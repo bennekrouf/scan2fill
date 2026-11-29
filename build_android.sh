@@ -40,19 +40,38 @@ if ! dx bundle --platform android --release; then
     echo "Attempting to resolve duplicate resources..."
 fi
 
-TARGET_RES="target/dx/scan2fil/release/android/app/app/src/main/res"
-SOURCE_ICONS="assets/icons/android"
-
-if [ -d "$TARGET_RES" ] && [ -d "$SOURCE_ICONS" ]; then
-    echo "🧹 Cleaning up ALL existing launcher icons in target..."
-    find "$TARGET_RES" -name "ic_launcher.webp" -delete
-    find "$TARGET_RES" -name "ic_launcher.png" -delete
-    find "$TARGET_RES" -name "ic_launcher_round.webp" -delete
-    find "$TARGET_RES" -name "ic_launcher_round.png" -delete
-    echo "📂 Copying correct icons from $SOURCE_ICONS..."
-    cp -R "$SOURCE_ICONS/"* "$TARGET_RES/"
+echo "🎨 Fixing launcher icons..."
+RES_DIR="target/dx/scan2fil/release/android/app/app/src/main/res"
+SOURCE_ICONS="manual_assets/android_icons"
+if ! ls -d "$SOURCE_ICONS"/mipmap-* >/dev/null 2>&1; then
+    ICON_SRC=$(awk '/^\[/ { b = ($0 == "[bundle]") } b && /^icon *=/ { split($0, a, "\""); print a[2]; exit }' Dioxus.toml 2>/dev/null || true)
+    if [ -z "$ICON_SRC" ] || [ ! -f "$ICON_SRC" ]; then
+        ICON_SRC="assets/icon.png"
+    fi
+    if [ -f "$ICON_SRC" ]; then
+        SOURCE_ICONS="$(mktemp -d)/android_icons"
+        for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            mkdir -p "$SOURCE_ICONS/mipmap-${d%%:*}"
+            sips -s format png -z "${d##*:}" "${d##*:}" "$ICON_SRC" --out "$SOURCE_ICONS/mipmap-${d%%:*}/ic_launcher.png" >/dev/null
+            cp "$SOURCE_ICONS/mipmap-${d%%:*}/ic_launcher.png" "$SOURCE_ICONS/mipmap-${d%%:*}/ic_launcher_round.png"
+        done
+        echo "   Launcher icons made from $ICON_SRC"
+    else
+        SOURCE_ICONS=""
+    fi
+fi
+if [ -d "$RES_DIR" ] && [ -n "$SOURCE_ICONS" ]; then
+    find "$RES_DIR" -name "ic_launcher.webp" -delete
+    find "$RES_DIR" -name "ic_launcher_round.webp" -delete
+    # Adaptive icon XMLs override PNGs on Android 8+ and show the default robot icon
+    rm -f "$RES_DIR/mipmap-anydpi-v26/ic_launcher.xml"
+    rm -f "$RES_DIR/mipmap-anydpi-v26/ic_launcher_round.xml"
+    cp -r "$SOURCE_ICONS/"mipmap-* "$RES_DIR/"
+    echo "✅ Icons updated."
+elif [ -z "$SOURCE_ICONS" ]; then
+    echo "⚠️  No app icon found (set a logo in ShipScreen, or put a mipmap-* set in manual_assets/android_icons) — keeping dx's default icons."
 else
-    echo "❌ Target resources or source icons not found. Build may fail."
+    echo "⚠️  Warning: Resources directory not found."
 fi
 
 echo "Resuming build with Gradle..."

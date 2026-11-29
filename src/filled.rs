@@ -5,13 +5,14 @@
 //! field api0 gave no place for is left off the page; the screen says how many.
 
 use crate::api0::{Area, Field};
+use crate::cells::{self, Comb};
 use crate::photo::Page;
 use crate::signature::{self, Strokes};
 use base64::Engine;
 
-/// Answer ink: a dark blue, like a pen.
-const INK: (f32, f32, f32) = (0.10, 0.20, 0.62);
-const INK_HEX: &str = "#1a3399";
+/// Answer ink: black.
+const INK: (f32, f32, f32) = (0.0, 0.0, 0.0);
+const INK_HEX: &str = "#000000";
 /// A4 width in points: the PDF page is that wide, as tall as the photo needs.
 const PDF_WIDTH: f32 = 595.0;
 
@@ -22,13 +23,23 @@ pub struct Mark {
     pub text: String,
     /// A tick in an option's box rather than written text.
     pub tick: bool,
+    /// One character centred in a character box rather than text on a line.
+    pub cell: bool,
     /// The signature, signed in the box, rather than text; empty otherwise.
     pub strokes: Strokes,
 }
 
 /// What goes on the page, and how many answers had nowhere to go. A field
 /// answered [`signature::SIGNED`] gets `signature`, the person's own.
-pub fn marks(fields: &[Field], answers: &[String], signature: &Strokes) -> (Vec<Mark>, usize) {
+/// `combs` holds each field's character boxes, if it has some; `read_text`
+/// says whether the page's printed text was read.
+pub fn marks(
+    fields: &[Field],
+    combs: &[Option<Comb>],
+    read_text: bool,
+    answers: &[String],
+    signature: &Strokes,
+) -> (Vec<Mark>, usize) {
     let mut out = Vec::new();
     let mut unplaced = 0;
     for (i, f) in fields.iter().enumerate() {
@@ -43,22 +54,41 @@ pub fn marks(fields: &[Field], answers: &[String], signature: &Strokes) -> (Vec<
                     area,
                     text: String::new(),
                     tick: false,
+                    cell: false,
                     strokes: signature.clone(),
                 }),
                 _ => unplaced += 1,
             }
-        } else if let Some(area) = chosen(f, answer) {
+            continue;
+        }
+        let spread = combs
+            .get(i)
+            .and_then(Option::as_ref)
+            .and_then(|c| Some((c, cells::spread(c, answer, read_text)?)));
+        if let Some(area) = chosen(f, answer) {
             out.push(Mark {
                 area,
                 text: "X".into(),
                 tick: true,
+                cell: false,
                 strokes: Vec::new(),
             });
+        } else if let Some((comb, chars)) = spread {
+            for (area, text) in comb.cells.iter().zip(chars) {
+                out.push(Mark {
+                    area: *area,
+                    text,
+                    tick: false,
+                    cell: true,
+                    strokes: Vec::new(),
+                });
+            }
         } else if let Some(area) = f.area {
             out.push(Mark {
                 area,
                 text: answer.to_string(),
                 tick: false,
+                cell: false,
                 strokes: Vec::new(),
             });
         } else {
@@ -86,6 +116,16 @@ fn chosen(f: &Field, answer: &str) -> Option<Area> {
 /// of the text, its baseline from the top, and its size.
 fn place(m: &Mark, w: f32, h: f32) -> (f32, f32, f32) {
     let (bx, by, bw, bh) = (m.area.x * w, m.area.y * h, m.area.w * w, m.area.h * h);
+    if m.cell {
+        // Centred in its box, a little smaller than it; Helvetica's capitals
+        // and digits are about 0.6 em wide and 0.7 em tall.
+        let size = (bh * 0.7).min(bw * 1.2);
+        return (
+            bx + (bw - size * 0.6) / 2.0,
+            by + (bh + size * 0.7) / 2.0,
+            size,
+        );
+    }
     if m.tick {
         let size = (bh.min(bw) * 1.1).clamp(w * 0.012, w * 0.04);
         return (
@@ -350,7 +390,7 @@ mod tests {
             "079 000 00 00".into(),
             "  ".into(),
         ];
-        let (m, unplaced) = marks(&fields, &answers, &Vec::new());
+        let (m, unplaced) = marks(&fields, &[], true, &answers, &Vec::new());
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].text, "Dupont Jean");
         assert!(m[1].tick && (m[1].area.x - 0.5).abs() < 1e-6);
@@ -358,6 +398,26 @@ mod tests {
             unplaced, 1,
             "the phone has no box; the empty e-mail is not counted"
         );
+    }
+
+    #[test]
+    fn an_answer_in_character_boxes_goes_one_letter_a_box() {
+        let fields = vec![Field {
+            label: "IBAN".into(),
+            area: area(0.3, 0.5, 0.6, 0.03),
+            ..Default::default()
+        }];
+        let cells: Vec<Area> = (0..4)
+            .map(|i| Area { x: 0.4 + i as f32 * 0.03, y: 0.5, w: 0.03, h: 0.03 })
+            .collect();
+        let combs = vec![Some(Comb { cells, printed: "CH".into() })];
+        let (m, _) = marks(&fields, &combs, true, &["CH12 34".into()], &Vec::new());
+        assert_eq!(m.iter().map(|m| m.text.as_str()).collect::<String>(), "1234");
+        assert!(m.iter().all(|m| m.cell));
+        assert!((m[3].area.x - 0.49).abs() < 1e-6);
+        // Too long for the boxes: written on the line as it was typed.
+        let (m, _) = marks(&fields, &combs, true, &["CH12 3456".into()], &Vec::new());
+        assert_eq!((m.len(), m[0].cell), (1, false));
     }
 
     #[test]
@@ -386,6 +446,7 @@ mod tests {
                 },
                 text: "Zoë (né) à Genève".into(),
                 tick: false,
+                cell: false,
                 strokes: Vec::new(),
             },
             Mark {
@@ -397,6 +458,7 @@ mod tests {
                 },
                 text: String::new(),
                 tick: false,
+                cell: false,
                 strokes: vec![vec![[0.1, 0.2], [0.4, 0.1], [0.6, 0.25]]],
             },
         ];
@@ -446,6 +508,8 @@ mod tests {
         let mine: Strokes = vec![vec![[0.1, 0.2], [0.4, 0.1], [0.6, 0.25]]];
         let (m, unplaced) = marks(
             &fields,
+            &[],
+            true,
             &[signature::SIGNED.into(), signature::SIGNED.into()],
             &mine,
         );
@@ -458,7 +522,7 @@ mod tests {
         assert!(dx + 0.1 * k >= 499.99 && dx + 0.6 * k <= 800.01);
         assert!(0.15 * k <= 35.01, "no taller than about a row of print");
         // Without a saved signature, nothing is drawn.
-        assert!(marks(&fields, &[signature::SIGNED.into()], &Vec::new())
+        assert!(marks(&fields, &[], true, &[signature::SIGNED.into()], &Vec::new())
             .0
             .is_empty());
     }
