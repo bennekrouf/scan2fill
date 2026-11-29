@@ -55,7 +55,7 @@ pub fn snapped(fields: &[Field], lines: &[Line]) -> (Vec<Field>, usize) {
                 }
             }
             if let Some(found) = find(&lines, &f.label, &mut used) {
-                f.area = Some(after(&found, &lines));
+                f.area = Some(after(&found, &lines, f.area));
                 found_labels += 1;
                 placed.push(i);
             }
@@ -212,7 +212,8 @@ fn union(words: &[Word]) -> Area {
 
 /// The space for the answer: after the label, up to the next printed word on
 /// its line (the next field's label), or under it when the line is full.
-fn after(found: &Found, lines: &[&Line]) -> Area {
+/// `guess` is the model's rough box for the answer, if it gave one.
+fn after(found: &Found, lines: &[&Line], guess: Option<Area>) -> Area {
     let l = union(&found.words);
     let row = union(&found.line.words);
     // Some readers (Google's) return the label's last word and the dotted
@@ -228,7 +229,7 @@ fn after(found: &Found, lines: &[&Line]) -> Area {
             w.area.x + w.area.w * kept as f32 / chars.len() as f32
         })
     });
-    let start = glued.unwrap_or(l.x + l.w) + 0.008;
+    let mut start = glued.unwrap_or(l.x + l.w) + 0.008;
     let rest = &found.line.words[found.next..];
     // The next printed word to the right, on this line or on another the
     // reader made of the same row (a label in a second column).
@@ -258,10 +259,24 @@ fn after(found: &Found, lines: &[&Line]) -> Area {
         gap < row.h * 0.8
     });
     let bare = rest.iter().all(|w| fold(&w.text).is_empty()) && crowded;
+    // A line drawn as a graphic is not text, so the reader does not see it:
+    // the model's guess then decides. On the label's row and to its right
+    // means the blank is there.
+    let drawn = guess.filter(|g| {
+        let middle = g.y + g.h / 2.0;
+        g.x >= l.x + l.w * 0.8 && middle >= row.y - row.h && middle <= row.y + row.h * 2.0
+    });
+    if let Some(g) = drawn {
+        // Where the drawn line starts, rather than right after the label.
+        if g.x < end - 0.05 {
+            start = start.max(g.x);
+        }
+    }
     // Written on the same line when the form leaves room there: a drawn
     // blank, or a colon after the label. A bare heading has its box below.
     let inline = glued.is_some()
         || bare
+        || drawn.is_some()
         || rest.iter().any(|w| is_blank(&w.text))
         || found.words.iter().any(|w| w.text.trim_end().ends_with(':'));
     if inline && end - start >= 0.05 {
@@ -534,6 +549,27 @@ mod tests {
         assert!(six.x < twelve.x);
         assert!((twelve.y - 0.60).abs() < 1e-6);
         assert!(out[0].area.is_none(), "no printed 'Durée' on this page");
+    }
+
+    #[test]
+    fn a_drawn_line_beside_the_label_is_written_on() {
+        // "Nom de la banque*" alone on its line: the blank is a drawn line the
+        // text reader does not see, but the model put the answer to its right.
+        let lines = vec![line(0.5, 0.07, "Nom de la banque*")];
+        let guess = Some(Area { x: 0.37, y: 0.5, w: 0.54, h: 0.015 });
+        let fields = vec![Field { label: "Nom de la banque".into(), area: guess, ..Default::default() }];
+        let r = snap(&fields, &lines)[0].area.unwrap();
+        assert!((r.x - 0.37).abs() < 1e-6, "from where the line starts: {r:?}");
+        assert!((r.y + r.h / 2.0 - 0.505).abs() < 0.004, "on the label's row: {r:?}");
+    }
+
+    #[test]
+    fn a_guess_under_the_label_keeps_the_answer_under_it() {
+        let lines = vec![line(0.5, 0.07, "Remarques")];
+        let guess = Some(Area { x: 0.07, y: 0.53, w: 0.8, h: 0.05 });
+        let fields = vec![Field { label: "Remarques".into(), area: guess, ..Default::default() }];
+        let r = snap(&fields, &lines)[0].area.unwrap();
+        assert!(r.y > 0.51 && (r.x - 0.07).abs() < 1e-6, "under the label: {r:?}");
     }
 
     #[test]

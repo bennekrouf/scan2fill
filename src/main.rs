@@ -4,6 +4,7 @@
 
 mod api0;
 mod auth;
+mod cells;
 mod config;
 mod filled;
 mod flatten;
@@ -487,6 +488,10 @@ fn QuestionPage(
     // on each keystroke races the typing and drops letters. A button that
     // fills it in makes a new input instead (`rev`).
     let mut rev = use_signal(|| 0u32);
+    // A signature drawn on this page but not saved with its own button: kept
+    // when the person moves on, rather than lost.
+    let unsaved = use_signal(Strokes::new);
+    let settings = use_context::<Signal<Settings>>();
     let mut set = move |v: String| {
         let mut a = answers.write();
         if a.len() <= index {
@@ -496,11 +501,22 @@ fn QuestionPage(
         drop(a);
         rev += 1;
     };
+    let mut leave = move |to: usize| {
+        let drawn = unsaved.peek().clone();
+        if !drawn.is_empty() {
+            let mut s = settings.peek().clone();
+            s.signature = drawn;
+            if commit(settings, s).is_ok() {
+                set(signature::SIGNED.to_string());
+            }
+        }
+        go(step, to);
+    };
     // This page is step index + 1.
     let (back, next) = (index, index + 2);
     let next_label = if index + 1 == total {
         tr("Check my answers ›", "Vérifier mes réponses ›")
-    } else if value.trim().is_empty() && !field.required {
+    } else if value.trim().is_empty() && unsaved.read().is_empty() && !field.required {
         tr("Skip ›", "Passer ›")
     } else {
         tr("Next ›", "Suivant ›")
@@ -525,7 +541,7 @@ fn QuestionPage(
             if shows_label { p { class: "step-label", if french() { "Sur le formulaire : {label}" } else { "On the form: {label}" } } }
             if !field.only_if.is_empty() { p { class: "step-label", if french() { "Seulement si {field.only_if}" } else { "Only if {field.only_if}" } } }
             if signs {
-                SignHere { index, answers }
+                SignHere { index, answers, unsaved }
             } else if !field.choices.is_empty() {
                 div { class: "step-choices",
                     for c in field.choices.iter().filter(|c| !c.label.trim().is_empty()) {
@@ -562,8 +578,8 @@ fn QuestionPage(
                 }, if french() { "Utiliser « {field.suggested} »" } else { "Use “{field.suggested}”" } }
             }
             div { class: "step-nav",
-                button { class: "step-back", onclick: move |_| go(step, back), {tr("‹ Back", "‹ Retour")} }
-                button { class: "step-next", onclick: move |_| go(step, next), "{next_label}" }
+                button { class: "step-back", onclick: move |_| leave(back), {tr("‹ Back", "‹ Retour")} }
+                button { class: "step-next", onclick: move |_| leave(next), "{next_label}" }
             }
         }
     }
@@ -659,7 +675,7 @@ fn Review(
 /// A field the person signs: their saved signature to use here, or a pad to
 /// sign on, which keeps the signature for the next forms too.
 #[component]
-fn SignHere(index: usize, answers: Signal<Vec<String>>) -> Element {
+fn SignHere(index: usize, answers: Signal<Vec<String>>, unsaved: Signal<Strokes>) -> Element {
     let settings = use_context::<Signal<Settings>>();
     let saved = settings.read().signature.clone();
     let signed = answers
@@ -677,7 +693,7 @@ fn SignHere(index: usize, answers: Signal<Vec<String>>) -> Element {
         return rsx! {
             div { class: "sign-here",
                 p { class: "step-label", {tr("Sign with your finger. scan2fil keeps your signature on this phone and offers it on the next forms.", "Signez avec le doigt. scan2fil garde votre signature sur ce téléphone et la propose sur les prochains formulaires.")} }
-                SignatureEditor { on_saved: move |_| set(signature::SIGNED) }
+                SignatureEditor { on_saved: move |_| set(signature::SIGNED), unsaved }
             }
         };
     }
@@ -701,21 +717,29 @@ fn SignHere(index: usize, answers: Signal<Vec<String>>) -> Element {
 }
 
 /// The pad, and a button that keeps what is drawn on it as the signature.
+/// `unsaved`, when given, follows what is drawn until it is saved, for the
+/// page to keep it if the person moves on without the button.
 #[component]
-fn SignatureEditor(on_saved: EventHandler<()>) -> Element {
+fn SignatureEditor(on_saved: EventHandler<()>, #[props(default)] unsaved: Option<Signal<Strokes>>) -> Element {
     let settings = use_context::<Signal<Settings>>();
     let mut drawn = use_signal(Strokes::new);
     let mut error = use_signal(|| None::<String>);
     rsx! {
         div { class: "sig-editor",
-        signature::Pad { on_change: move |s| drawn.set(s) }
+        signature::Pad { on_change: move |s: Strokes| {
+            if let Some(mut u) = unsaved { u.set(s.clone()); }
+            drawn.set(s);
+        } }
         if let Some(e) = error() { p { class: "error small", "{e}" } }
         button { class: "big primary", disabled: drawn.read().is_empty(),
             onclick: move |_| {
                 let mut s = settings.peek().clone();
                 s.signature = drawn();
                 match commit(settings, s) {
-                    Ok(()) => on_saved.call(()),
+                    Ok(()) => {
+                        if let Some(mut u) = unsaved { u.set(Strokes::new()); }
+                        on_saved.call(());
+                    }
                     Err(e) => error.set(Some(e)),
                 }
             },
@@ -733,7 +757,13 @@ fn FilledForm(
     page: Arc<photo::Page>,
     show_filled: Signal<bool>,
 ) -> Element {
-    let (fields, found) = layout::snapped(&reading.fields, &page.lines);
+    // Where each answer goes depends only on the page, so it is worked out
+    // once, not again for each render.
+    let (fields, found, combs) = use_hook(|| {
+        let (fields, found) = layout::snapped(&reading.fields, &page.lines);
+        let combs = cells::combs(&fields, &page);
+        (fields, found, combs)
+    });
     // Answers whose label wasn't found on the page sit where the model
     // guessed, which can be a line or two off.
     let guessed = match &page.text_problem {
@@ -748,7 +778,13 @@ fn FilledForm(
         None => None,
     };
     let saved_signature = use_context::<Signal<Settings>>().read().signature.clone();
-    let (marks, unplaced) = filled::marks(&fields, &answers.read(), &saved_signature);
+    let (marks, unplaced) = filled::marks(
+        &fields,
+        &combs,
+        !page.lines.is_empty(),
+        &answers.read(),
+        &saved_signature,
+    );
     let preview = filled::svg(&page, &marks);
     let mut status = use_signal(|| None::<String>);
     let share = {

@@ -188,11 +188,11 @@ plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$PLIST_PATH"
 plutil -replace CFBundleDisplayName -string "scan2fil" "$PLIST_PATH"
 
 # Build Number — owned by ShipScreen (Version step), injected per build
-BUILD_NUMBER="4"
-echo "   Version 1.0 ($BUILD_NUMBER)"
+BUILD_NUMBER="5"
+echo "   Version 1.1 ($BUILD_NUMBER)"
 
 plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$PLIST_PATH"
-plutil -replace CFBundleShortVersionString -string "1.0" "$PLIST_PATH"
+plutil -replace CFBundleShortVersionString -string "1.1" "$PLIST_PATH"
 plutil -replace MinimumOSVersion -string "14.0" "$PLIST_PATH"
 plutil -replace CFBundlePackageType -string "APPL" "$PLIST_PATH"
 
